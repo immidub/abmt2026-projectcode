@@ -68,6 +68,8 @@ PARTIALLY = "partially within Furttal"
 
 # Chart colours (validated reference palette, light mode)
 C_FULLY, C_PARTIAL = "#257de0", "#f47230"
+C_RAIL, C_BUS = C_PARTIAL, C_FULLY  # map: colour by mode, line style by coverage
+LS_PARTIAL = (0, (4, 1.5))
 C_TEXT, C_TEXT2, C_GRID = "#191919", "#666666", "#e6e6e6"
 
 
@@ -394,6 +396,42 @@ def style_axis(ax):
     ax.set_axisbelow(True)
 
 
+def label_lines(ax, lines, stops, inside):
+    """Write the line number on each line, inside the Furttal. Candidate spots are
+    the line's Furttal stops and the midpoints between consecutive ones; each label
+    takes the spot farthest from the labels already placed, to limit overlaps."""
+    order = sorted(lines, key=lambda ln: ({"rail": 0, "bus": 1}.get(lines[ln][0]["mode"], 2),
+                                          natural_key(ln)))
+    placed = []
+    for line in order:
+        cands = set()
+        for r in lines[line]:
+            seq = r["stop_ids"]
+            for a, b in zip(seq, seq[1:] + [None]):
+                if a in inside:
+                    cands.add((stops[a]["x"], stops[a]["y"]))
+                    if b in inside:
+                        cands.add(((stops[a]["x"] + stops[b]["x"]) / 2,
+                                   (stops[a]["y"] + stops[b]["y"]) / 2))
+        if not cands:
+            continue
+        cands = sorted(cands)
+        cx = np.mean([c[0] for c in cands])
+        cy = np.mean([c[1] for c in cands])
+
+        def score(c):
+            free = min((np.hypot(c[0] - p[0], c[1] - p[1]) for p in placed), default=np.inf)
+            return (min(free, 1500.0), -np.hypot(c[0] - cx, c[1] - cy))
+
+        x, y = max(cands, key=score)
+        placed.append((x, y))
+        color = C_RAIL if lines[line][0]["mode"] == "rail" else C_BUS
+        ax.text(x, y, line, fontsize=7, fontweight="bold", color=color,
+                ha="center", va="center", zorder=4,
+                bbox=dict(boxstyle="round,pad=0.2", facecolor="white",
+                          edgecolor=color, linewidth=0.8, alpha=0.9))
+
+
 def plot_map(lines, summary, stops, inside, poly, path):
     coverage = dict(zip(summary["Line"], summary["Furttal coverage"]))
     fig, ax = plt.subplots(figsize=(10, 9))
@@ -401,8 +439,9 @@ def plot_map(lines, summary, stops, inside, poly, path):
         ax=ax, facecolor="#eef3fa", edgecolor="#4a5b70", linewidth=1.2, zorder=1)
 
     for line, rs in lines.items():
-        color = C_FULLY if coverage[line] == FULLY else C_PARTIAL
         rail = rs[0]["mode"] == "rail"
+        color = C_RAIL if rail else C_BUS
+        ls = "-" if coverage[line] == FULLY else LS_PARTIAL
         drawn = set()
         for r in rs:
             seq = tuple(r["stop_ids"])
@@ -411,11 +450,13 @@ def plot_map(lines, summary, stops, inside, poly, path):
             drawn.add(seq)
             ax.plot([stops[s]["x"] for s in seq], [stops[s]["y"] for s in seq],
                     color=color, linewidth=2.6 if rail else 1.4,
-                    linestyle="-" if rail else (0, (4, 1.5)), alpha=0.85, zorder=2)
+                    linestyle=ls, alpha=0.85, zorder=2)
 
     xs = [stops[s]["x"] for s in inside]
     ys = [stops[s]["y"] for s in inside]
     ax.scatter(xs, ys, s=10, color=C_TEXT, zorder=3, linewidths=0)
+
+    label_lines(ax, lines, stops, inside)
 
     minx, miny, maxx, maxy = poly.bounds
     ax.set_xlim(minx - 3000, maxx + 3000)
@@ -425,10 +466,10 @@ def plot_map(lines, summary, stops, inside, poly, path):
     for s in ax.spines.values():
         s.set_visible(False)
     handles = [
-        Line2D([], [], color=C_FULLY, lw=2.6, label=f"Rail - {FULLY}"),
-        Line2D([], [], color=C_PARTIAL, lw=2.6, label=f"Rail - {PARTIALLY}"),
-        Line2D([], [], color=C_FULLY, lw=1.4, ls=(0, (4, 1.5)), label=f"Bus - {FULLY}"),
-        Line2D([], [], color=C_PARTIAL, lw=1.4, ls=(0, (4, 1.5)), label=f"Bus - {PARTIALLY}"),
+        Line2D([], [], color=C_RAIL, lw=2.6, label=f"Rail - {FULLY}"),
+        Line2D([], [], color=C_RAIL, lw=2.6, ls=LS_PARTIAL, label=f"Rail - {PARTIALLY}"),
+        Line2D([], [], color=C_BUS, lw=1.4, label=f"Bus - {FULLY}"),
+        Line2D([], [], color=C_BUS, lw=1.4, ls=LS_PARTIAL, label=f"Bus - {PARTIALLY}"),
         Line2D([], [], color=C_TEXT, marker="o", lw=0, ms=4, label="Stop in Furttal"),
     ]
     ax.legend(handles=handles, loc="upper left", fontsize=8, frameon=False)
