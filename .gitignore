@@ -9,4 +9,5 @@ dependency-reduced-pom.xml
 simulation_output
 
 # Large MATSim output (exceeds GitHub 100 MB limit)
-project/PT Analysis/Baseline_simulation_Output/output_events.xml.gz
+project/PT Analysis/Baseline_simulation_Output/
+__pycache__

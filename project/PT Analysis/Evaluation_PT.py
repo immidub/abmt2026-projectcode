@@ -10,14 +10,18 @@ For every line with at least one stop inside the Furttal operation area:
   - frequency: median headway per direction for AM peak, midday and PM peak,
     measured at the line's busiest Furttal stop, plus runs per day
   - occupancy reconstructed from the events file: passengers on board on every
-    stop-to-stop segment of every simulated trip. Min / mean / max over all
-    segments (simple mean), once for the whole line and once for the Furttal
-    segments only (segments starting or ending at a Furttal stop).
-    Loads are scaled by SAMPLE_SCALE (10 % sample -> x10); the load factor is
-    the scaled load divided by the vehicle capacity (seats + standing).
+    stop-to-stop segment of every simulated trip, once for the whole line and
+    once for the Furttal segments only (segments starting or ending at a
+    Furttal stop). Loads are scaled by SAMPLE_SCALE (10 % sample -> x10).
+  - all averages use the overall load factor: passengers on board vs. places
+    offered (seats + standing), both weighted by segment length (straight line
+    between stops):  overall load factor = passenger-km / place-km
+    Used for the line summary, the hourly usage, the underused-hour rule and
+    the underused periods.
 
 Outputs (folder Results/):
-  - PT_lines_Furttal.xlsx   (Summary, Hourly load factor, Furttal stops, Segments)
+  - PT_lines_Furttal.xlsx   (Summary, Underused periods, Hourly usage,
+                               Hourly load factor, Furttal stops, Segments, Method)
   - map_lines_Furttal.png, occupancy_by_line.png, load_factor_by_hour.png
   - summary printed to the console
 """
@@ -55,11 +59,12 @@ PERIODS = {  # name: (start hour, end hour)
 }
 DIRECTIONS = ("H", "R")  # GTFS directions encoded as route-id suffix
 
-# An hour of a line counts as "underused" when the hourly mean over all its
-# stop-to-stop segments is below the threshold. Rail uses passengers instead of
-# load factor, because 1 % of a 3000-seat train is already 30 passengers.
+# An hour of a line counts as "underused" when its overall load factor
+# (passenger-km / place-km) is below the threshold. Rail uses the km-weighted mean
+# number of passengers on board instead, because 1 % of a 3000-place train is
+# already 30 passengers.
 UNDERUSED_RULE = {  # mode: (metric, threshold)  metric = "lf" [%] or "pax"
-    "bus": ("lf", 10.0),
+    "bus": ("lf", 30.0),
     "rail": ("pax", 50.0),
 }
 
@@ -276,13 +281,36 @@ def frequency(rs, stops, inside):
     return out
 
 
+def add_segment_km(seg, stops):
+    """Segment length (straight line between the two stops, LV95) and the
+    passenger-km / place-km of every segment."""
+    km = {}
+    for a, b in seg[["from_stop", "to_stop"]].drop_duplicates().itertuples(index=False):
+        km[(a, b)] = np.hypot(stops[b]["x"] - stops[a]["x"], stops[b]["y"] - stops[a]["y"]) / 1000
+    seg["km"] = [km[k] for k in zip(seg["from_stop"], seg["to_stop"])]
+    seg["pkm"] = seg["load"] * seg["km"]
+    seg["ckm"] = seg["capacity"] * seg["km"]
+    return seg
+
+
+def ratio(num, den, factor=1.0):
+    """num / den * factor, NaN where den is 0 (works on scalars and Series)."""
+    den = den.where(den > 0) if isinstance(den, pd.Series) else (den if den > 0 else np.nan)
+    return num / den * factor
+
+
 def occupancy_stats(seg, prefix):
-    """Absolute (scaled pax) and relative (load / vehicle capacity) occupancy."""
+    """Absolute (scaled pax) and relative occupancy.
+    avg occ. = passenger-km / vehicle-km, avg load factor = passenger-km / place-km
+    (overall load factor). min / max load factor = lowest / highest overall load
+    factor of a single trip. min / max occ. = lowest / highest segment load."""
     if seg.empty:
         vals = [np.nan] * 6
     else:
-        vals = [seg["load"].min(), seg["load"].mean(), seg["load"].max(),
-                seg["lf"].min() * 100, seg["lf"].mean() * 100, seg["lf"].max() * 100]
+        t = seg.groupby("departure_id")[["pkm", "ckm"]].sum()
+        trip_lf = ratio(t["pkm"], t["ckm"], 100)
+        vals = [seg["load"].min(), ratio(seg["pkm"].sum(), seg["km"].sum()), seg["load"].max(),
+                trip_lf.min(), ratio(seg["pkm"].sum(), seg["ckm"].sum(), 100), trip_lf.max()]
     names = ["min occ. [pax]", "avg occ. [pax]", "max occ. [pax]",
              "min load factor [%]", "avg load factor [%]", "max load factor [%]"]
     return {f"{prefix} {n}": round(float(v), 1) for n, v in zip(names, vals)}
@@ -333,22 +361,45 @@ def build_summary(lines, stops, inside, segments):
 
 
 # --- 3b. Usage by hour & underused periods -----------------------------------
+# All averages use the overall method: passengers on board vs. places offered,
+# both weighted by segment length (passenger-km / place-km).
+def usage_totals(d, keys):
+    """Per group of segments: trips, places offered, km totals, km-weighted mean
+    occupancy, overall load factor, peak load and share of empty segments."""
+    g = (d.assign(empty=d["load_sim"] == 0)
+         .groupby(keys)
+         .agg(trips=("departure_id", "nunique"), vkm=("km", "sum"), pkm=("pkm", "sum"),
+              ckm=("ckm", "sum"), max_pax=("load", "max"), empty=("empty", "mean")))
+    g["offered"] = (d.groupby(keys + ["departure_id"])["capacity"].max()
+                    .groupby(level=list(range(len(keys)))).sum())
+    g["avg_pax"] = ratio(g["pkm"], g["vkm"])
+    g["lf"] = ratio(g["pkm"], g["ckm"], 100)
+    g["empty"] *= 100
+    return g.reset_index()
+
+
+USAGE_COLS = {  # internal name -> Excel column
+    "trips": "Trips",
+    "offered": "Offered places [trips x capacity]",
+    "vkm": "Vehicle-km",
+    "pkm": f"Passenger-km x{SAMPLE_SCALE}",
+    "ckm": "Place-km",
+    "avg_pax": f"Avg occ. x{SAMPLE_SCALE} [pax] (km-weighted)",
+    "max_pax": f"Max occ. x{SAMPLE_SCALE} [pax]",
+    "lf": "Overall load factor [%]",
+    "empty": "Empty segments [%]",
+}
+
+
 def hourly_usage(seg, line_mode):
-    """Per line and hour (segment departure): trips, passengers, load factor,
-    share of empty segments, and whether the hour is underused."""
-    d = seg.assign(hour=(seg["dep_time"] // 3600).astype(int),
-                   empty=seg["load_sim"] == 0)
-    h = (d.groupby(["line", "hour"])
-         .agg(trips=("departure_id", "nunique"), avg_pax=("load", "mean"),
-              max_pax=("load", "max"), avg_lf=("lf", "mean"), empty=("empty", "mean"))
-         .reset_index())
-    h["avg_lf"] *= 100
-    h["empty"] *= 100
+    """Per line and hour (segment departure) usage, and whether the hour is underused."""
+    d = seg.assign(hour=(seg["dep_time"] // 3600).astype(int))
+    h = usage_totals(d, ["line", "hour"])
     h["mode"] = h["line"].map(line_mode)
 
     def is_underused(r):
         metric, thr = UNDERUSED_RULE.get(r["mode"], ("lf", 10.0))
-        return (r["avg_lf"] if metric == "lf" else r["avg_pax"]) < thr
+        return (r["lf"] if metric == "lf" else r["avg_pax"]) < thr
 
     h["underused"] = h.apply(is_underused, axis=1)
     order = sorted(line_mode, key=lambda x: ({"rail": 0, "bus": 1}.get(line_mode[x], 2),
@@ -362,22 +413,21 @@ def underused_periods(hourly, seg):
     d = seg.assign(hour=(seg["dep_time"] // 3600).astype(int))
     rows = []
     for line, g in hourly[hourly["underused"]].groupby("line", sort=False):
+        mode = g["mode"].iloc[0]
+        metric, thr = UNDERUSED_RULE.get(mode, ("lf", 10.0))
         hours = g["hour"].tolist()
         start = prev = hours[0]
         for hr in hours[1:] + [None]:
             if hr is not None and hr == prev + 1:
                 prev = hr
                 continue
-            s = d[(d["line"] == line) & d["hour"].between(start, prev)]
-            metric, thr = UNDERUSED_RULE.get(g["mode"].iloc[0], ("lf", 10.0))
+            s = d[(d["line"] == line) & d["hour"].between(start, prev)].assign(_k=0)
+            tot = usage_totals(s, ["_k"]).iloc[0]
             rows.append({
-                "Line": line, "Mode": g["mode"].iloc[0],
+                "Line": line, "Mode": mode,
                 "Period": f"{start:02d}:00-{prev + 1:02d}:00", "Hours": prev - start + 1,
-                "Trips": s["departure_id"].nunique(),
-                f"Avg occ. x{SAMPLE_SCALE} [pax]": round(s["load"].mean(), 1),
-                "Avg load factor [%]": round(s["lf"].mean() * 100, 1),
-                "Empty segments [%]": round((s["load_sim"] == 0).mean() * 100, 1),
-                "Rule": f"{'load factor' if metric == 'lf' else 'avg pax'} < {thr:g}"
+                **{col: round(float(tot[k]), 1) for k, col in USAGE_COLS.items()},
+                "Rule": f"{'overall load factor' if metric == 'lf' else 'avg pax'} < {thr:g}"
                         + (" %" if metric == "lf" else ""),
             })
             if hr is not None:
@@ -509,7 +559,7 @@ def plot_occupancy(summary, path, unit="occ. [pax]",
             if i == len(modes) - 1:
                 ax.set_xlabel(xlabel, color=C_TEXT2, fontsize=8)
     handles = [Line2D([], [], color="#a8c8ef", lw=3, label="min - max"),
-               Line2D([], [], color=C_FULLY, marker="o", lw=0, ms=6, label="mean")]
+               Line2D([], [], color=C_FULLY, marker="o", lw=0, ms=6, label="average (km-weighted)")]
     if ref_line is not None:
         handles.append(Line2D([], [], color=C_TEXT2, lw=1, ls=(0, (3, 2)),
                               label=f"{ref_line:.0f} % = full vehicle"))
@@ -534,10 +584,10 @@ def plot_hourly(hourly, path):
         s.set_visible(False)
     ax.set_facecolor("#f4f4f4")  # hours without service
     cb = fig.colorbar(im, ax=ax, fraction=0.025, pad=0.01, extend="max")
-    cb.set_label("Mean load factor [%] (capped at 100)", color=C_TEXT2, fontsize=8)
+    cb.set_label("Overall load factor [%] (capped at 100)", color=C_TEXT2, fontsize=8)
     cb.ax.tick_params(labelsize=8, colors=C_TEXT2)
     cb.outline.set_visible(False)
-    ax.set_title("Mean load factor on Furttal segments by hour (grey = no service)",
+    ax.set_title("Overall load factor on Furttal segments by hour (grey = no service)",
                  color=C_TEXT, fontsize=11, loc="left")
     fig.tight_layout()
     fig.savefig(path, dpi=150)
@@ -594,6 +644,7 @@ def main():
     seg["capacity"] = seg["vehicle"].map(veh_cap)
     seg["lf"] = seg["load"] / seg["capacity"]
     seg["in_furttal"] = seg["from_stop"].isin(inside) | seg["to_stop"].isin(inside)
+    seg = add_segment_km(seg, stops)
     print(f"   {len(seg):,} segments, {seg['departure_id'].nunique():,} trips")
 
     print("3) Computing line indicators ...")
@@ -609,17 +660,13 @@ def main():
         lambda ln: f"{int(per_line['h'].get(ln, 0))} / {int(served.get(ln, 0))}")
     summary["Underused periods"] = summary["Line"].map(lambda ln: per_line["p"].get(ln, ""))
     usage_out = usage.assign(hour=usage["hour"].map(lambda x: f"{x:02d}:00")).round(1).rename(
-        columns={"line": "Line", "mode": "Mode", "hour": "Hour", "trips": "Trips",
-                 "avg_pax": f"Avg occ. x{SAMPLE_SCALE} [pax]",
-                 "max_pax": f"Max occ. x{SAMPLE_SCALE} [pax]",
-                 "avg_lf": "Avg load factor [%]", "empty": "Empty segments [%]",
-                 "underused": "Underused"})
-    usage_out = usage_out[["Line", "Mode", "Hour", "Trips", f"Avg occ. x{SAMPLE_SCALE} [pax]",
-                           f"Max occ. x{SAMPLE_SCALE} [pax]", "Avg load factor [%]",
-                           "Empty segments [%]", "Underused"]]
+        columns={"line": "Line", "mode": "Mode", "hour": "Hour", "underused": "Underused",
+                 **USAGE_COLS})
+    usage_out = usage_out[["Line", "Mode", "Hour", *USAGE_COLS.values(), "Underused"]]
 
     fseg = seg[seg["in_furttal"]].assign(hour=(seg["dep_time"] // 3600).astype(int))
-    hourly = (fseg.groupby(["line", "hour"])["lf"].mean().mul(100).round(1)
+    fh = fseg.groupby(["line", "hour"])[["pkm", "ckm"]].sum()
+    hourly = (ratio(fh["pkm"], fh["ckm"], 100).round(1)
               .unstack("hour").reindex(summary["Line"]))
     if not hourly.empty:
         hourly = hourly.reindex(columns=range(hourly.columns.min(), hourly.columns.max() + 1))
@@ -641,11 +688,12 @@ def main():
         dep=seg["dep_time"].map(s_to_hms),
         arr=seg["arr_time"].map(s_to_hms),
         lf=(seg["lf"] * 100).round(1),
+        km=seg["km"].round(3),
     )[["line", "route_id", "departure_id", "vehicle", "from_name", "to_name", "dep", "arr",
-       "load_sim", "load", "capacity", "lf", "in_furttal"]].rename(columns={
+       "km", "load_sim", "load", "capacity", "lf", "in_furttal"]].rename(columns={
         "line": "Line", "route_id": "Route", "departure_id": "Departure", "vehicle": "Vehicle",
         "from_name": "From stop", "to_name": "To stop", "dep": "Departure time",
-        "arr": "Arrival time", "load_sim": "Load (simulated)",
+        "arr": "Arrival time", "km": "Length [km]", "load_sim": "Load (simulated)",
         "load": f"Load x{SAMPLE_SCALE} [pax]", "capacity": "Capacity",
         "lf": "Load factor [%]", "in_furttal": "Furttal segment"})
     seg_out = seg_out.sort_values(["Line", "Departure", "Departure time"])
@@ -655,15 +703,27 @@ def main():
 
     print("4) Writing outputs ...")
     xlsx = OUT_DIR / "PT_lines_Furttal.xlsx"
+    method = pd.DataFrame({"Note": [
+        "Overall load factor = sum(passengers x segment km) / sum(capacity x segment km) "
+        "= passenger-km / place-km: all passengers on board vs. all places offered.",
+        "Avg occ. = passenger-km / vehicle-km (passengers on board, weighted by distance).",
+        "Segment km = straight-line distance between the two stops (LV95).",
+        f"Passengers scaled x{SAMPLE_SCALE} (10 % sample); capacity = seats + standing.",
+        "Summary: min / max load factor = lowest / highest overall load factor of a single "
+        "trip; min / max occ. = lowest / highest load on a single segment.",
+        "Hour = hour of segment departure. Hourly usage and underused periods cover the "
+        "whole line; 'Hourly load factor' covers Furttal segments only.",
+        "Offered places = sum over trips of the vehicle capacity.",
+    ]})
     write_excel(xlsx, {"Summary": summary, "Underused periods": periods,
                        "Hourly usage": usage_out, "Hourly load factor": hourly,
-                       "Furttal stops": furttal_stops, "Segments": seg_out})
+                       "Furttal stops": furttal_stops, "Segments": seg_out, "Method": method})
     plot_map(lines, summary, stops, inside, poly, OUT_DIR / "map_lines_Furttal.png")
     plot_occupancy(summary, OUT_DIR / "occupancy_by_line.png")
     plot_occupancy(summary, OUT_DIR / "occupancy_relative_by_line.png",
                    unit="load factor [%]",
-                   xlabel=f"Load factor = passengers (x{SAMPLE_SCALE}) / vehicle capacity [%]",
-                   title="Relative occupancy per line (stop-to-stop segments)", ref_line=100)
+                   xlabel="Overall load factor = passenger-km / place-km [%]",
+                   title="Overall load factor per line (range = single trips)", ref_line=100)
     if not hourly.empty:
         plot_hourly(hourly, OUT_DIR / "load_factor_by_hour.png")
     print(f"   written to {OUT_DIR}")
@@ -678,7 +738,7 @@ def main():
             "Line min load factor [%]", "Line avg load factor [%]", "Line max load factor [%]",
             "Furttal min load factor [%]", "Furttal avg load factor [%]",
             "Furttal max load factor [%]"]
-    print("\nRelative occupancy (load factor = scaled load / vehicle capacity)\n"
+    print("\nRelative occupancy (overall load factor = passenger-km / place-km)\n"
           + summary[cols].to_string(index=False))
     rules = ", ".join(f"{m}: {'load factor' if k == 'lf' else 'avg pax'} < {t:g}"
                       for m, (k, t) in UNDERUSED_RULE.items())
